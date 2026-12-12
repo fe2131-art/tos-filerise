@@ -1,0 +1,174 @@
+version: "3.8"
+
+services:
+  __APP_ID__:
+    # FileRise Core v3.49.0, the
+    # self-hosted web file manager and
+    # storage hub (uploads, sharing
+    # links, per-folder access control,
+    # previews, in-browser editor and
+    # WebDAV), packaged unmodified
+    # from the upstream author's Docker
+    # Hub image
+    # error311/filerise-docker:v3.49.0,
+    # version-pinned for amd64 and
+    # arm64 (verified from the Docker
+    # Hub API), not latest. Licence:
+    # MIT for FileRise Core (upstream
+    # LICENSE bundled verbatim as
+    # upstream-LICENSE.txt; bundled
+    # dependencies and system packages
+    # keep their own licences);
+    # FileRise is a project of error311.
+    # The separately sold FileRise Pro
+    # bundle is NOT included in this
+    # package and no Pro licence is
+    # configured. No external database
+    # is needed (verified live).
+    image: error311/filerise-docker:v3.49.0
+    container_name: __APP_ID__
+    restart: unless-stopped
+    # Three mounts, all inside the app
+    # data folder: data/uploads holds
+    # your files, data/users the
+    # accounts and access settings and
+    # data/metadata the indexes, share
+    # links, logs and the generated
+    # persistent-tokens key. This
+    # package does not expose your NAS
+    # shared folders; upload or copy
+    # files into FileRise to manage
+    # them. Privacy: files, accounts,
+    # share links, logs and the
+    # generated key stay in the app
+    # data folder, and deleting that
+    # folder deletes them. Back up
+    # data/metadata/persistent_tokens.key
+    # together with the rest of the app
+    # data folder; losing it can make
+    # stored secrets unreadable.
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/data/uploads:/var/www/uploads
+      - /Volume1/DockerAppData/__APP_ID__/data/users:/var/www/users
+      - /Volume1/DockerAppData/__APP_ID__/data/metadata:/var/www/metadata
+    # Web UI only (WebDAV is off by
+    # default upstream and can be
+    # enabled by the administrator on
+    # this same port):
+    # <NAS>:18626/ (80 inside the
+    # container). No other port is
+    # published. Authentication,
+    # verified live: there is no
+    # default account or password.
+    # Immediately after installing,
+    # open the page and create the
+    # first administrator account
+    # before anyone else on your
+    # network can; until that first
+    # account exists, the first visitor
+    # is offered administrator setup.
+    # Afterwards login is required and
+    # TOTP two-factor authentication
+    # can be enabled per account.
+    # Share links you create can be
+    # opened by anyone who has the
+    # link, so set a password and an
+    # expiry in FileRise when needed.
+    # The connection is unencrypted
+    # HTTP, so use it only on a trusted
+    # LAN and never expose port 18626
+    # directly to the internet; use a
+    # TLS reverse proxy for remote
+    # access.
+    ports:
+      - "18626:80"
+    # No secret is written in this
+    # file: PERSISTENT_TOKENS_KEY is
+    # deliberately not set, so on a
+    # pristine install the upstream
+    # startup generates a unique random
+    # key and persists it in
+    # data/metadata/persistent_tokens.key
+    # (mode 600, verified live); it is
+    # reused on later starts and never
+    # appears in the container log
+    # (verified live). Third-party API
+    # disclosure: by default FileRise
+    # sends nothing to external
+    # services and there is no
+    # telemetry. ClamAV signature
+    # auto-update (freshclam, on by
+    # default upstream) and virus
+    # scanning are disabled in this
+    # package, so nothing is fetched
+    # at startup. Optional features
+    # you configure yourself can
+    # connect out: OIDC single sign-on
+    # to your identity provider (OIDC
+    # auto-create is disabled here),
+    # ONLYOFFICE to your own document
+    # server, WebDAV or other storage
+    # sources you add, share-link
+    # recipients, and the optional
+    # paid Pro bundle download from
+    # filerise.net, which is not
+    # included and not configured in
+    # this package.
+    environment:
+      - TIMEZONE=${TZ:-Asia/Shanghai}
+      - PUID=1000
+      - PGID=1000
+      - CHOWN_ON_START=true
+      - SCAN_ON_START=false
+      - CLAMAV_AUTO_UPDATE=false
+      - VIRUS_SCAN_ENABLED=false
+      - FR_OIDC_AUTO_CREATE=false
+      - LOG_STREAM=error
+    # user: "0:0" is DELIBERATE and
+    # only for startup: the upstream
+    # startup script remaps the
+    # www-data user to PUID/PGID,
+    # generates the persistent-tokens
+    # key, fixes data-folder ownership
+    # and starts Apache on port 80.
+    # The Apache web workers that serve
+    # requests run as the unprivileged
+    # www-data user (uid 1000).
+    user: "0:0"
+    # The image's Apache also listens
+    # on 443 (SSL module default, no
+    # TLS site is configured and the
+    # upstream HTTPS_PORT override does
+    # not match the tab-indented
+    # ports.conf line, verified live).
+    # This package serves plain HTTP
+    # only, so the wrapper removes the
+    # unused 443 listener before
+    # running the unmodified upstream
+    # startup script; port 80 is then
+    # the only listener (verified
+    # live).
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        sed -i '/Listen 443/d' /etc/apache2/ports.conf
+        exec /usr/local/bin/start.sh
+    # Healthcheck: the image ships curl
+    # (verified) and the upstream
+    # healthcheck probes the local web
+    # UI, which answers HTTP 200 once
+    # Apache is up, without any
+    # external connection (verified
+    # live on the test port).
+    healthcheck:
+      test: ["CMD-SHELL", "unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY; curl -fsS --max-time 5 http://127.0.0.1/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+x-app-meta:
+  web:
+    port: 18626
+    protocol: http
