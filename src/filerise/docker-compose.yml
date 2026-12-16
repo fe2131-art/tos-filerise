@@ -28,13 +28,19 @@ services:
     image: error311/filerise-docker:v3.49.0
     container_name: __APP_ID__
     restart: unless-stopped
-    # Three mounts, all inside the app
+    # Four mounts, all inside the app
     # data folder: data/uploads holds
     # your files, data/users the
     # accounts and access settings and
     # data/metadata the indexes, share
     # links, logs and the generated
-    # persistent-tokens key. This
+    # persistent-tokens key, and
+    # data/apache2 a writable copy of
+    # the Apache config tree (the
+    # wrapper copies /etc/apache2
+    # there on first start and edits
+    # the copy; the image's own tree
+    # stays read-only). This
     # package does not expose your NAS
     # shared folders; upload or copy
     # files into FileRise to manage
@@ -51,6 +57,7 @@ services:
       - /Volume1/DockerAppData/__APP_ID__/data/uploads:/var/www/uploads
       - /Volume1/DockerAppData/__APP_ID__/data/users:/var/www/users
       - /Volume1/DockerAppData/__APP_ID__/data/metadata:/var/www/metadata
+      - /Volume1/DockerAppData/__APP_ID__/data/apache2:/appdata/apache2
     # Web UI only (WebDAV is off by
     # default upstream and can be
     # enabled by the administrator on
@@ -113,47 +120,106 @@ services:
     # paid Pro bundle download from
     # filerise.net, which is not
     # included and not configured in
-    # this package.
+    # this package. TIMEZONE is
+    # deliberately not set: the
+    # upstream startup script is
+    # bypassed and config.php cannot
+    # be edited as non-root, so
+    # in-app times stay at the
+    # upstream default
+    # America/New_York.
     environment:
-      - TIMEZONE=${TZ:-Asia/Shanghai}
-      - PUID=1000
-      - PGID=1000
-      - CHOWN_ON_START=true
       - SCAN_ON_START=false
       - CLAMAV_AUTO_UPDATE=false
       - VIRUS_SCAN_ENABLED=false
       - FR_OIDC_AUTO_CREATE=false
       - LOG_STREAM=error
-    # user: "0:0" is DELIBERATE and
-    # only for startup: the upstream
-    # startup script remaps the
-    # www-data user to PUID/PGID,
-    # generates the persistent-tokens
-    # key, fixes data-folder ownership
-    # and starts Apache on port 80.
-    # The Apache web workers that serve
-    # requests run as the unprivileged
-    # www-data user (uid 1000).
-    user: "0:0"
+    # Non-root (V1 rectification):
+    # the wrapper copies the Apache
+    # config tree to the app data
+    # folder, reproduces the upstream
+    # startup steps that do not need
+    # root, and starts Apache
+    # directly as www-data (uid 99).
+    # Apache's User/Group directives
+    # are ignored when started as
+    # non-root, so the server keeps
+    # running as uid 99, gid 100.
+    user: "99:100"
     # The image's Apache also listens
     # on 443 (SSL module default, no
-    # TLS site is configured and the
-    # upstream HTTPS_PORT override does
-    # not match the tab-indented
-    # ports.conf line, verified live).
-    # This package serves plain HTTP
-    # only, so the wrapper removes the
-    # unused 443 listener before
-    # running the unmodified upstream
-    # startup script; port 80 is then
-    # the only listener (verified
-    # live).
+    # TLS site is configured). This
+    # package serves plain HTTP only,
+    # so the wrapper copies the Apache
+    # config tree to the app data
+    # folder and removes the unused 443
+    # listener (2 lines) from the copy;
+    # the upstream startup script is
+    # bypassed. Port 80 is then the
+    # only listener.
     entrypoint:
       - /bin/sh
       - -c
       - |
-        sed -i '/Listen 443/d' /etc/apache2/ports.conf
-        exec /usr/local/bin/start.sh
+        set -e
+        mkdir -p /appdata/apache2 /var/www/metadata/log /var/www/metadata/sessions /tmp/apache2
+        if [ ! -f /appdata/apache2/apache2.conf ]; then
+          echo '[entrypoint] Copying Apache config tree to /appdata/apache2'
+          cp -a /etc/apache2/. /appdata/apache2/
+          sed -i '/Listen 443/d' /appdata/apache2/ports.conf
+          cat > /appdata/apache2/conf-enabled/timeout.conf <<'FILERISE_TIMEOUT_EOF'
+        Timeout 600
+        FILERISE_TIMEOUT_EOF
+          cat > /appdata/apache2/conf-enabled/limit_request_body.conf <<'FILERISE_LIMIT_EOF'
+        <Directory "/var/www/public">
+          LimitRequestBody 5368709120
+        </Directory>
+        FILERISE_LIMIT_EOF
+          if grep -qE '^ServerName\s' /appdata/apache2/apache2.conf; then
+            sed -i 's|^ServerName .*|ServerName FileRise|' /appdata/apache2/apache2.conf
+          else
+            echo 'ServerName FileRise' >> /appdata/apache2/apache2.conf
+          fi
+          sed -i 's|^</VirtualHost>|  php_value session.save_path "/var/www/metadata/sessions"\n  php_value upload_max_filesize 5G\n  php_value post_max_size 5G\n  php_value error_log "/var/www/metadata/log/php-error.log"\n</VirtualHost>|' /appdata/apache2/sites-available/000-default.conf
+        fi
+        mkdir -p /var/www/uploads /var/www/users /var/www/metadata
+        chmod 775 /var/www/uploads /var/www/users /var/www/metadata 2>/dev/null || true
+        chmod 700 /var/www/metadata/sessions 2>/dev/null || true
+        : > /var/www/metadata/log/error.log || true
+        : > /var/www/metadata/log/access.log || true
+        chmod 664 /var/www/metadata/log/error.log /var/www/metadata/log/access.log 2>/dev/null || true
+        if [ ! -f /var/www/users/users.txt ]; then
+          echo "" > /var/www/users/users.txt
+          chmod 664 /var/www/users/users.txt
+        fi
+        if [ ! -f /var/www/metadata/createdTags.json ]; then
+          echo "[]" > /var/www/metadata/createdTags.json
+          chmod 664 /var/www/metadata/createdTags.json
+        fi
+        if [ -n "$${PERSISTENT_TOKENS_KEY:-}" ]; then
+          export PERSISTENT_TOKENS_KEY_SOURCE="$${PERSISTENT_TOKENS_KEY_SOURCE:-env}"
+        elif [ -s /var/www/metadata/persistent_tokens.key ]; then
+          PERSISTENT_TOKENS_KEY="$$(tr -d '\r\n' < /var/www/metadata/persistent_tokens.key)"
+          export PERSISTENT_TOKENS_KEY
+          export PERSISTENT_TOKENS_KEY_SOURCE="file"
+        elif [ -s /var/www/metadata/share_folder_links.json ]; then
+          unset PERSISTENT_TOKENS_KEY || true
+          export PERSISTENT_TOKENS_KEY_SOURCE="legacy_default"
+        else
+          generated_key="$$(openssl rand -hex 32)"
+          printf '%s' "$${generated_key}" > /var/www/metadata/persistent_tokens.key
+          chmod 600 /var/www/metadata/persistent_tokens.key
+          export PERSISTENT_TOKENS_KEY="$${generated_key}"
+          export PERSISTENT_TOKENS_KEY_SOURCE="generated_file"
+        fi
+        export APACHE_RUN_USER=www-data
+        export APACHE_RUN_GROUP=www-data
+        export APACHE_PID_FILE=/tmp/apache2/apache2.pid
+        export APACHE_RUN_DIR=/tmp/apache2
+        export APACHE_LOCK_DIR=/tmp/apache2
+        export APACHE_LOG_DIR=/tmp/apache2
+        tail -n0 -F /var/www/metadata/log/error.log 2>/dev/null &
+        exec /usr/sbin/apache2 -D FOREGROUND -d /appdata/apache2 -f /appdata/apache2/apache2.conf
     # Healthcheck: the image ships curl
     # (verified) and the upstream
     # healthcheck probes the local web
