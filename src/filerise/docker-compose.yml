@@ -162,7 +162,24 @@ services:
       - -c
       - |
         set -e
-        mkdir -p /appdata/apache2 /var/www/metadata/log /var/www/metadata/sessions /tmp/apache2
+        mkdir -p /appdata/apache2 /tmp/apache2
+        mkdir -p /var/www/uploads /var/www/users /var/www/metadata 2>/dev/null || true
+        mkdir -p /var/www/metadata/log 2>/dev/null || true
+        SESSION_PATH=/var/www/metadata/sessions
+        if [ -d "$$SESSION_PATH" ] && [ -w "$$SESSION_PATH" ]; then
+          :
+        elif mkdir -p "$$SESSION_PATH" 2>/dev/null && [ -w "$$SESSION_PATH" ]; then
+          :
+        else
+          SESSION_PATH=/tmp/filerise-sessions
+          mkdir -p "$$SESSION_PATH"
+        fi
+        chmod 700 "$$SESSION_PATH" 2>/dev/null || true
+        if [ -w /var/www/metadata/log ]; then
+          LOG_PATH=/var/www/metadata/log
+        else
+          LOG_PATH=/tmp/apache2
+        fi
         if [ ! -f /appdata/apache2/apache2.conf ]; then
           echo '[entrypoint] Copying Apache config tree to /appdata/apache2'
           cp -a /etc/apache2/. /appdata/apache2/
@@ -180,37 +197,54 @@ services:
           else
             echo 'ServerName FileRise' >> /appdata/apache2/apache2.conf
           fi
-          sed -i 's|^</VirtualHost>|  php_value session.save_path "/var/www/metadata/sessions"\n  php_value upload_max_filesize 5G\n  php_value post_max_size 5G\n  php_value error_log "/var/www/metadata/log/php-error.log"\n</VirtualHost>|' /appdata/apache2/sites-available/000-default.conf
+          sed -i "s|^</VirtualHost>|  php_value session.save_path \"$$SESSION_PATH\"\n  php_value upload_max_filesize 5G\n  php_value post_max_size 5G\n  php_value error_log \"$$LOG_PATH/php-error.log\"\n</VirtualHost>|" /appdata/apache2/sites-available/000-default.conf
+          if [ "$$LOG_PATH" != /var/www/metadata/log ]; then
+            sed -i 's|^    ErrorLog .*|    ErrorLog /tmp/apache2/error.log|; s|^    CustomLog .*|    CustomLog /tmp/apache2/access.log combined|' /appdata/apache2/sites-available/000-default.conf
+          fi
         fi
-        mkdir -p /var/www/uploads /var/www/users /var/www/metadata
         chmod 775 /var/www/uploads /var/www/users /var/www/metadata 2>/dev/null || true
-        chmod 700 /var/www/metadata/sessions 2>/dev/null || true
-        : > /var/www/metadata/log/error.log || true
-        : > /var/www/metadata/log/access.log || true
-        chmod 664 /var/www/metadata/log/error.log /var/www/metadata/log/access.log 2>/dev/null || true
+        truncate -s 0 "$$LOG_PATH/error.log" 2>/dev/null || true
+        truncate -s 0 "$$LOG_PATH/access.log" 2>/dev/null || true
+        chmod 664 "$$LOG_PATH/error.log" "$$LOG_PATH/access.log" 2>/dev/null || true
         if [ ! -f /var/www/users/users.txt ]; then
-          echo "" > /var/www/users/users.txt
-          chmod 664 /var/www/users/users.txt
+          echo "" > /var/www/users/users.txt 2>/dev/null || true
+          chmod 664 /var/www/users/users.txt 2>/dev/null || true
         fi
         if [ ! -f /var/www/metadata/createdTags.json ]; then
-          echo "[]" > /var/www/metadata/createdTags.json
-          chmod 664 /var/www/metadata/createdTags.json
+          echo "[]" > /var/www/metadata/createdTags.json 2>/dev/null || true
+          chmod 664 /var/www/metadata/createdTags.json 2>/dev/null || true
         fi
+        has_existing_key_state() {
+          [ -f /var/www/users/users.txt ] && grep -q '[^[:space:]]' /var/www/users/users.txt 2>/dev/null && return 0
+          [ -s /var/www/users/.setup_complete ] && return 0
+          [ -s /var/www/users/adminConfig.json ] && return 0
+          [ -s /var/www/users/userPermissions.json ] && return 0
+          [ -s /var/www/users/persistent_tokens.json ] && return 0
+          [ -s /var/www/metadata/sources.json ] && return 0
+          [ -s /var/www/metadata/share_links.json ] && return 0
+          [ -s /var/www/metadata/share_folder_links.json ] && return 0
+          return 1
+        }
         if [ -n "$${PERSISTENT_TOKENS_KEY:-}" ]; then
           export PERSISTENT_TOKENS_KEY_SOURCE="$${PERSISTENT_TOKENS_KEY_SOURCE:-env}"
-        elif [ -s /var/www/metadata/persistent_tokens.key ]; then
+        elif [ -s /var/www/metadata/persistent_tokens.key ] && [ -r /var/www/metadata/persistent_tokens.key ]; then
           PERSISTENT_TOKENS_KEY="$$(tr -d '\r\n' < /var/www/metadata/persistent_tokens.key)"
           export PERSISTENT_TOKENS_KEY
           export PERSISTENT_TOKENS_KEY_SOURCE="file"
-        elif [ -s /var/www/metadata/share_folder_links.json ]; then
+        elif has_existing_key_state; then
+          echo '[entrypoint] WARNING: persistent-tokens key file is missing or unreadable but existing encrypted state was found; continuing with the legacy built-in key. Stored secrets may be unreadable.' >&2
           unset PERSISTENT_TOKENS_KEY || true
           export PERSISTENT_TOKENS_KEY_SOURCE="legacy_default"
-        else
+        elif [ ! -e /var/www/metadata/persistent_tokens.key ] && [ -w /var/www/metadata ]; then
           generated_key="$$(openssl rand -hex 32)"
           printf '%s' "$${generated_key}" > /var/www/metadata/persistent_tokens.key
           chmod 600 /var/www/metadata/persistent_tokens.key
           export PERSISTENT_TOKENS_KEY="$${generated_key}"
           export PERSISTENT_TOKENS_KEY_SOURCE="generated_file"
+        else
+          echo '[entrypoint] WARNING: persistent-tokens key file is missing or unreadable and /var/www/metadata is not writable; continuing with the legacy built-in key. Stored secrets may be unreadable.' >&2
+          unset PERSISTENT_TOKENS_KEY || true
+          export PERSISTENT_TOKENS_KEY_SOURCE="legacy_default"
         fi
         export APACHE_RUN_USER=www-data
         export APACHE_RUN_GROUP=www-data
@@ -218,7 +252,7 @@ services:
         export APACHE_RUN_DIR=/tmp/apache2
         export APACHE_LOCK_DIR=/tmp/apache2
         export APACHE_LOG_DIR=/tmp/apache2
-        tail -n0 -F /var/www/metadata/log/error.log 2>/dev/null &
+        tail -n0 -F "$$LOG_PATH/error.log" 2>/dev/null &
         exec /usr/sbin/apache2 -D FOREGROUND -d /appdata/apache2 -f /appdata/apache2/apache2.conf
     # Healthcheck: the image ships curl
     # (verified) and the upstream
